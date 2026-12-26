@@ -38,7 +38,7 @@ pub fn morton_encode_u32(x: u16, y: u16, z: u16) -> u32 {
 // --- 21 bit resolution per channel morton curve ---
 //---------------------------------------------------
 
-#[inline]
+#[inline(always)]
 #[cfg(any(not(all(target_arch = "x86_64", target_feature = "bmi2")), test))]
 fn split_by_3_u64_scalar(a: u32) -> u64 {
     let mut x = a as u64 & 0x1fffff; // we only look at the first 21 bits
@@ -57,14 +57,6 @@ pub(crate) unsafe fn morton_encode_u64_bmi2(x: u32, y: u32, z: u32) -> u64 {
     core::arch::x86_64::_pdep_u64(x as u64, MORTON64_MASK_X)
         | core::arch::x86_64::_pdep_u64(y as u64, MORTON64_MASK_Y)
         | core::arch::x86_64::_pdep_u64(z as u64, MORTON64_MASK_Z)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
-#[inline]
-pub(crate) unsafe fn morton_encode_u64_unorm_bmi2(p: DVec3) -> u64 {
-    let p = p * (1 << 21) as f64;
-    unsafe { morton_encode_u64_bmi2(p.x as u32, p.y as u32, p.z as u32) }
 }
 
 #[inline]
@@ -112,18 +104,9 @@ pub fn morton_encode_u64_unorm(p: DVec3) -> u64 {
 #[inline]
 pub(crate) unsafe fn morton_encode_u128_bmi2(x: u64, y: u64, z: u64) -> u128 {
     let lo = unsafe { morton_encode_u64_bmi2(x as u32, y as u32, z as u32) } as u128;
-    let hi = unsafe {
-        morton_encode_u64_bmi2((x >> 21) as u32, (y >> 21) as u32, (z >> 21) as u32)
-    } as u128;
+    let hi = unsafe { morton_encode_u64_bmi2((x >> 21) as u32, (y >> 21) as u32, (z >> 21) as u32) }
+        as u128;
     lo | (hi << 63)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
-#[inline]
-pub(crate) unsafe fn morton_encode_u128_unorm_bmi2(p: DVec3) -> u128 {
-    let p = p * (1u64 << 42) as f64;
-    unsafe { morton_encode_u128_bmi2(p.x as u64, p.y as u64, p.z as u64) }
 }
 
 #[inline]
@@ -137,9 +120,17 @@ pub fn split_by_3_u128(a: u64) -> u128 {
 /// Encode x,y,z position into a u128 morton value.
 /// Input should be 0..=2u64.pow(42) (or 1u64 << 42)
 pub fn morton_encode_u128(x: u64, y: u64, z: u64) -> u128 {
-    let lo = morton_encode_u64(x as u32, y as u32, z as u32) as u128;
-    let hi = morton_encode_u64((x >> 21) as u32, (y >> 21) as u32, (z >> 21) as u32) as u128;
-    lo | (hi << 63)
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: BMI2 is enabled at compile time via target_feature.
+        unsafe { morton_encode_u128_bmi2(x, y, z) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        let lo = morton_encode_u64(x as u32, y as u32, z as u32) as u128;
+        let hi = morton_encode_u64((x >> 21) as u32, (y >> 21) as u32, (z >> 21) as u32) as u128;
+        lo | (hi << 63)
+    }
 }
 
 #[inline]
