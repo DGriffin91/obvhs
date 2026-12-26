@@ -20,13 +20,15 @@ use rayon::{
         IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator,
         ParallelIterator,
     },
-    slice::ParallelSliceMut,
+    slice::{ParallelSlice, ParallelSliceMut},
 };
 
 #[cfg(not(feature = "parallel"))]
 use rdst::RadixSort;
 
 use crate::bvh2::DEFAULT_MAX_STACK_DEPTH;
+#[cfg(target_arch = "x86_64")]
+use crate::ploc::morton::{morton_encode_u64_unorm_bmi2, morton_encode_u128_unorm_bmi2};
 use crate::ploc::morton::{morton_encode_u64_unorm, morton_encode_u128_unorm};
 use crate::{Boundable, bvh2::node::Bvh2Node};
 use crate::{aabb::Aabb, bvh2::Bvh2};
@@ -718,6 +720,13 @@ impl RadixKey for Morton64 {
 
 trait MortonCode: RadixKey + Send + Sync + Copy {
     fn new(index: usize, center: DVec3) -> Self;
+    fn fill_mortons_slice(
+        mortons: &mut [Self],
+        nodes: &[Bvh2Node],
+        base_index: usize,
+        scale: DVec3,
+        offset: DVec3,
+    );
     fn index(&self) -> usize;
     fn code64(&self) -> u64;
     fn code128(&self) -> u128;
@@ -730,6 +739,41 @@ impl MortonCode for Morton128 {
             index: index as u64,
             code: morton_encode_u128_unorm(center),
             padding: Default::default(),
+        }
+    }
+    fn fill_mortons_slice(
+        mortons: &mut [Self],
+        nodes: &[Bvh2Node],
+        base_index: usize,
+        scale: DVec3,
+        offset: DVec3,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("bmi2") {
+            #[target_feature(enable = "bmi2")]
+            unsafe fn fill_bmi2(
+                mortons: &mut [Morton128],
+                nodes: &[Bvh2Node],
+                base_index: usize,
+                scale: DVec3,
+                offset: DVec3,
+            ) {
+                for (i, (morton, leaf)) in mortons.iter_mut().zip(nodes.iter()).enumerate() {
+                    let center = leaf.aabb().center().as_dvec3() * scale + offset;
+                    *morton = Morton128 {
+                        index: (base_index + i) as u64,
+                        code: unsafe { morton_encode_u128_unorm_bmi2(center) },
+                        padding: Default::default(),
+                    };
+                }
+            }
+            // SAFETY: Runtime check above verified BMI2 support.
+            unsafe { fill_bmi2(mortons, nodes, base_index, scale, offset) };
+            return;
+        }
+        for (i, (morton, leaf)) in mortons.iter_mut().zip(nodes.iter()).enumerate() {
+            let center = leaf.aabb().center().as_dvec3() * scale + offset;
+            *morton = Self::new(base_index + i, center);
         }
     }
     #[inline(always)]
@@ -752,6 +796,40 @@ impl MortonCode for Morton64 {
         Morton64 {
             index: index as u64,
             code: morton_encode_u64_unorm(center),
+        }
+    }
+    fn fill_mortons_slice(
+        mortons: &mut [Self],
+        nodes: &[Bvh2Node],
+        base_index: usize,
+        scale: DVec3,
+        offset: DVec3,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("bmi2") {
+            #[target_feature(enable = "bmi2")]
+            unsafe fn fill_bmi2(
+                mortons: &mut [Morton64],
+                nodes: &[Bvh2Node],
+                base_index: usize,
+                scale: DVec3,
+                offset: DVec3,
+            ) {
+                for (i, (morton, leaf)) in mortons.iter_mut().zip(nodes.iter()).enumerate() {
+                    let center = leaf.aabb().center().as_dvec3() * scale + offset;
+                    *morton = Morton64 {
+                        index: (base_index + i) as u64,
+                        code: unsafe { morton_encode_u64_unorm_bmi2(center) },
+                    };
+                }
+            }
+            // SAFETY: Runtime check above verified BMI2 support.
+            unsafe { fill_bmi2(mortons, nodes, base_index, scale, offset) };
+            return;
+        }
+        for (i, (morton, leaf)) in mortons.iter_mut().zip(nodes.iter()).enumerate() {
+            let center = leaf.aabb().center().as_dvec3() * scale + offset;
+            *morton = Self::new(base_index + i, center);
         }
     }
     #[inline(always)]
@@ -779,34 +857,24 @@ fn sort_nodes_by_morton<M: MortonCode>(
     crate::scope!("sort_nodes");
     let nodes_count = nodes.len();
 
-    let gen_mort = |(index, (morton, leaf)): (usize, (&mut M, &Bvh2Node))| {
-        let center = leaf.aabb().center().as_dvec3() * scale + offset;
-        *morton = M::new(index, center);
-    };
-
     #[cfg(feature = "parallel")]
     {
         let min_parallel = 100_000;
         if nodes_count > min_parallel {
+            let chunk_size = nodes_count.div_ceil(rayon::current_num_threads()).max(1);
             mortons
-                .par_iter_mut()
-                .zip(nodes.par_iter())
+                .par_chunks_mut(chunk_size)
+                .zip(nodes.par_chunks(chunk_size))
                 .enumerate()
-                .for_each(gen_mort);
+                .for_each(|(chunk_idx, (m_chunk, n_chunk))| {
+                    M::fill_mortons_slice(m_chunk, n_chunk, chunk_idx * chunk_size, scale, offset);
+                });
         } else {
-            mortons
-                .iter_mut()
-                .zip(nodes.iter())
-                .enumerate()
-                .for_each(gen_mort);
+            M::fill_mortons_slice(mortons, nodes, 0, scale, offset);
         }
     }
     #[cfg(not(feature = "parallel"))]
-    mortons
-        .iter_mut()
-        .zip(nodes.iter())
-        .enumerate()
-        .for_each(gen_mort);
+    M::fill_mortons_slice(mortons, nodes, 0, scale, offset);
 
     #[cfg(feature = "parallel")]
     {
