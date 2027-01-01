@@ -1,6 +1,7 @@
 use std::borrow::Borrow;
 
 use crate::{
+    bounds::Bounds,
     bvh2::Bvh2,
     fast_stack,
     faststack::FastStack,
@@ -9,7 +10,7 @@ use crate::{
 
 /// Provide a set of leaves that need to be rebuilt. After calling, flags will be true for any node index up the tree
 /// that needs to be included in the partial rebuild.
-pub fn compute_rebuild_path_flags<I, L>(bvh: &Bvh2, leaves: I, flags: &mut Vec<bool>)
+pub fn compute_rebuild_path_flags<B: Bounds, I, L>(bvh: &Bvh2<B>, leaves: I, flags: &mut Vec<bool>)
 where
     I: IntoIterator<Item = L>,
     L: Borrow<u32>,
@@ -41,7 +42,7 @@ where
     }
 }
 
-impl PlocBuilder {
+impl<B: Bounds> PlocBuilder<B> {
     /// Fully rebuild the bvh from its current leaves.
     ///
     /// # Arguments
@@ -52,7 +53,7 @@ impl PlocBuilder {
     ///   just use search_distance.
     pub fn full_rebuild(
         &mut self,
-        bvh: &mut Bvh2,
+        bvh: &mut Bvh2<B>,
         search_distance: PlocSearchDistance,
         sort_precision: SortPrecision,
         search_depth_threshold: usize,
@@ -97,7 +98,7 @@ impl PlocBuilder {
     ///   just use search_distance.
     pub fn partial_rebuild(
         &mut self,
-        bvh: &mut Bvh2,
+        bvh: &mut Bvh2<B>,
         should_remove: impl Fn(usize) -> bool,
         search_distance: PlocSearchDistance,
         sort_precision: SortPrecision,
@@ -135,7 +136,7 @@ impl PlocBuilder {
 
     fn rebuild_from_leaves<const PARTIAL: bool>(
         &mut self,
-        bvh: &mut Bvh2,
+        bvh: &mut Bvh2<B>,
         search_distance: PlocSearchDistance,
         sort_precision: SortPrecision,
         search_depth_threshold: usize,
@@ -151,7 +152,7 @@ impl PlocBuilder {
         self.mortons.clear();
 
         // Rebuild BVH from leaves
-        let total_aabb = *bvh.nodes[0].aabb();
+        let total_aabb = bvh.nodes[0].aabb();
         let sdt = search_depth_threshold;
         match search_distance {
             PlocSearchDistance::Minimum => {

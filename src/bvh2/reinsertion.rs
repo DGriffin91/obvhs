@@ -14,6 +14,7 @@ use rayon::{
 use rdst::{RadixKey, RadixSort};
 
 use crate::{
+    bounds::Bounds,
     bvh2::{Bvh2, Bvh2Node},
     fast_stack,
     faststack::FastStack,
@@ -35,7 +36,12 @@ impl ReinsertionOptimizer {
     /// proportion of the batch_size_ratio. If None, the following sequence is used:
     /// (1..32).step_by(2).map(|n| 1.0 / n as f32) or
     /// 1/1, 1/3, 1/5, 1/7, 1/9, 1/11, 1/13, 1/15, 1/17, 1/19, 1/21, 1/23, 1/25, 1/27, 1/29, 1/31
-    pub fn run(&mut self, bvh: &mut Bvh2, batch_size_ratio: f32, ratio_sequence: Option<Vec<f32>>) {
+    pub fn run<B: Bounds>(
+        &mut self,
+        bvh: &mut Bvh2<B>,
+        batch_size_ratio: f32,
+        ratio_sequence: Option<Vec<f32>>,
+    ) {
         crate::scope!("reinsertion_optimize");
 
         if bvh.nodes.is_empty() || bvh.nodes[0].is_leaf() || batch_size_ratio <= 0.0 {
@@ -60,7 +66,12 @@ impl ReinsertionOptimizer {
     /// * `candidates` - A list of ids for nodes that need to be re-inserted.
     /// * `iterations` - The number of times reinsertion is run. Parallel reinsertion passes can result in conflicts
     ///   that potentially limit the proportion of reinsertions in a single pass.
-    pub fn run_with_candidates(&mut self, bvh: &mut Bvh2, candidates: &[u32], iterations: u32) {
+    pub fn run_with_candidates<B: Bounds>(
+        &mut self,
+        bvh: &mut Bvh2<B>,
+        candidates: &[u32],
+        iterations: u32,
+    ) {
         crate::scope!("reinsertion_optimize_candidates");
 
         if bvh.nodes.is_empty() || bvh.nodes[0].is_leaf() {
@@ -74,7 +85,7 @@ impl ReinsertionOptimizer {
         self.candidates = candidates
             .iter()
             .map(|node_id| {
-                let cost = bvh.nodes[*node_id as usize].aabb().half_area();
+                let cost = bvh.nodes[*node_id as usize].aabb().cost();
                 Candidate {
                     cost,
                     node_id: *node_id,
@@ -87,7 +98,11 @@ impl ReinsertionOptimizer {
         self.optimize_specific_candidates(bvh, iterations);
     }
 
-    pub fn optimize_impl(&mut self, bvh: &mut Bvh2, ratio_sequence: Option<Vec<f32>>) {
+    pub fn optimize_impl<B: Bounds>(
+        &mut self,
+        bvh: &mut Bvh2<B>,
+        ratio_sequence: Option<Vec<f32>>,
+    ) {
         bvh.children_are_ordered_after_parents = false;
         // This initially preforms reinsertion at the specified ratio, then at progressively smaller ratios,
         // focusing more reinsertion time at the top of the bvh. The original method would perform reinsertion
@@ -108,7 +123,7 @@ impl ReinsertionOptimizer {
         });
     }
 
-    pub fn optimize_specific_candidates(&mut self, bvh: &mut Bvh2, iterations: u32) {
+    pub fn optimize_specific_candidates<B: Bounds>(&mut self, bvh: &mut Bvh2<B>, iterations: u32) {
         bvh.children_are_ordered_after_parents = false;
         for _ in 0..iterations {
             self.optimize_candidates(bvh, self.candidates.len());
@@ -116,7 +131,7 @@ impl ReinsertionOptimizer {
     }
 
     /// Find potential candidates for reinsertion
-    fn find_candidates(&mut self, bvh: &mut Bvh2, node_count: usize) {
+    fn find_candidates<B: Bounds>(&mut self, bvh: &mut Bvh2<B>, node_count: usize) {
         // This method just takes the first node_count*2 nodes in the bvh and sorts them by their half area
         // This seemed to find candidates much faster while resulting in similar bvh traversal performance vs the original method
         // https://github.com/madmann91/bvh/blob/3490634ae822e5081e41f09498fcce03bc1419e3/src/bvh/v2/reinsertion_optimizer.h#L88
@@ -129,7 +144,7 @@ impl ReinsertionOptimizer {
             .skip(1)
             .for_each(|(i, node)| {
                 self.candidates.push(Candidate {
-                    cost: node.aabb().half_area(),
+                    cost: node.aabb().cost(),
                     node_id: i as u32,
                 });
             });
@@ -137,7 +152,7 @@ impl ReinsertionOptimizer {
     }
 
     #[allow(unused_variables)]
-    fn optimize_candidates(&mut self, bvh: &mut Bvh2, count: usize) {
+    fn optimize_candidates<B: Bounds>(&mut self, bvh: &mut Bvh2<B>, count: usize) {
         self.touched.fill(false);
 
         #[cfg(feature = "parallel")]
@@ -194,7 +209,7 @@ impl ReinsertionOptimizer {
     }
 
     #[inline(always)]
-    fn get_conflicts(&self, bvh: &mut Bvh2, from: u32, to: u32) -> [usize; 5] {
+    fn get_conflicts<B: Bounds>(&self, bvh: &mut Bvh2<B>, from: u32, to: u32) -> [usize; 5] {
         [
             to as usize,
             from as usize,
@@ -228,7 +243,7 @@ impl RadixKey for Candidate {
     }
 }
 
-pub fn find_reinsertion(bvh: &Bvh2, node_id: usize) -> Reinsertion {
+pub fn find_reinsertion<B: Bounds>(bvh: &Bvh2<B>, node_id: usize) -> Reinsertion {
     if bvh.parents.is_empty() {
         panic!("Parents mapping required. Please run Bvh2::init_parents() before reinsert_node()")
     }
@@ -271,12 +286,12 @@ pub fn find_reinsertion(bvh: &Bvh2, node_id: usize) -> Reinsertion {
         to: 0,
         area_diff: 0.0,
     };
-    let node_area = bvh.nodes[node_id].aabb().half_area();
+    let node_area = bvh.nodes[node_id].aabb().cost();
 
-    let parent_area = bvh.nodes[bvh.parents[node_id] as usize].aabb().half_area();
+    let parent_area = bvh.nodes[bvh.parents[node_id] as usize].aabb().cost();
     let mut area_diff = parent_area;
     let mut sibling_id = Bvh2Node::get_sibling_id(node_id);
-    let mut pivot_bbox = *bvh.nodes[sibling_id].aabb();
+    let mut pivot_bbox = bvh.nodes[sibling_id].aabb();
     let parent_id = bvh.parents[node_id] as usize;
     let mut pivot_id = parent_id;
     let aabb = bvh.nodes[node_id].aabb();
@@ -294,7 +309,7 @@ pub fn find_reinsertion(bvh: &Bvh2, node_id: usize) -> Reinsertion {
                 }
 
                 let dst_node = &bvh.nodes[top_sibling_id as usize];
-                let merged_area = dst_node.aabb().union(aabb).half_area();
+                let merged_area = dst_node.aabb().union(&aabb).cost();
                 let reinsert_area = top_area_diff - merged_area;
                 if reinsert_area > best_reinsertion.area_diff {
                     best_reinsertion.to = top_sibling_id;
@@ -302,15 +317,15 @@ pub fn find_reinsertion(bvh: &Bvh2, node_id: usize) -> Reinsertion {
                 }
 
                 if !dst_node.is_leaf() {
-                    let child_area = reinsert_area + dst_node.aabb().half_area();
+                    let child_area = reinsert_area + dst_node.aabb().cost();
                     stack.push((child_area, dst_node.first_index));
                     stack.push((child_area, dst_node.first_index + 1));
                 }
             }
 
             if pivot_id != parent_id {
-                pivot_bbox = pivot_bbox.union(bvh.nodes[sibling_id].aabb());
-                area_diff += bvh.nodes[pivot_id].aabb().half_area() - pivot_bbox.half_area();
+                pivot_bbox = pivot_bbox.union(&bvh.nodes[sibling_id].aabb());
+                area_diff += bvh.nodes[pivot_id].aabb().cost() - pivot_bbox.cost();
             }
 
             if pivot_id == 0 {
@@ -331,7 +346,7 @@ pub fn find_reinsertion(bvh: &Bvh2, node_id: usize) -> Reinsertion {
     best_reinsertion
 }
 
-pub fn reinsert_node(bvh: &mut Bvh2, from: usize, to: usize) {
+pub fn reinsert_node<B: Bounds>(bvh: &mut Bvh2<B>, from: usize, to: usize) {
     if bvh.parents.is_empty() {
         panic!("Parents mapping required. Please run Bvh2::init_parents() before reinsert_node()")
     }

@@ -6,6 +6,7 @@
 //! - [PLOC](https://meistdan.github.io/publications/ploc/paper.pdf) BVH2 builder with [Parallel Reinsertion](https://meistdan.github.io/publications/prbvh/paper.pdf) and spatial pre-splits.
 //! - [CWBVH](https://research.nvidia.com/sites/default/files/publications/ylitie2017hpg-paper.pdf) An eight-way compressed wide BVH8 builder. Each BVH Node is compressed so that it takes up only 80 bytes per node.
 //! - Tools for dynamically updating and optimizing the BVH2. ([Added in 0.3](https://github.com/DGriffin91/obvhs/pull/8))
+//! - BVH2 supports custom bounding volumes, like 2D AABBs, with the [`Bounds`] trait.
 //! - CPU traversal for both BVH2 and CWBVH (SIMD traversal, intersecting 4 nodes at a time)
 //! - For GPU traversal example, see the [Tray Racing](https://github.com/DGriffin91/tray_racing) benchmark
 //!
@@ -69,11 +70,13 @@
 use std::time::Duration;
 
 use aabb::Aabb;
+use bounds::Bounds;
 use glam::Mat4;
 use ploc::{PlocSearchDistance, SortPrecision};
 use triangle::Triangle;
 
 pub mod aabb;
+pub mod bounds;
 pub mod bvh2;
 pub mod cwbvh;
 pub mod faststack;
@@ -89,15 +92,19 @@ pub mod triangle;
 pub const INVALID: u32 = u32::MAX;
 
 /// A trait for types that can be bounded by an axis-aligned bounding box (AABB). Used in Bvh2/CwBvh validation.
+///
+/// Uses [`Aabb`] by default, but [`Bvh2`](bvh2::Bvh2) also supports other types that implement [`Bounds`].
 #[cfg(feature = "parallel")]
-pub trait Boundable: Send + Sync {
-    fn aabb(&self) -> Aabb;
+pub trait Boundable<B: Bounds = Aabb>: Send + Sync {
+    fn aabb(&self) -> B;
 }
 
 /// A trait for types that can be bounded by an axis-aligned bounding box (AABB). Used in Bvh2/CwBvh validation.
+///
+/// Uses [`Aabb`] by default, but [`Bvh2`](bvh2::Bvh2) also supports other types that implement [`Bounds`].
 #[cfg(not(feature = "parallel"))]
-pub trait Boundable {
-    fn aabb(&self) -> Aabb;
+pub trait Boundable<B: Bounds = Aabb> {
+    fn aabb(&self) -> B;
 }
 
 /// A trait for types that can have a matrix transform applied. Primarily for testing/examples.

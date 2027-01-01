@@ -3,9 +3,15 @@
 use std::ops::BitAnd;
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3A;
+use glam::{Vec3, Vec3A};
 
-use crate::{Boundable, ray::Ray};
+use crate::{
+    Boundable,
+    bounds::Bounds,
+    bvh2::node::SmallBvh2Node,
+    ploc::morton::{MortonSpace3d, morton_encode_u64_unorm, morton_encode_u128_unorm},
+    ray::Ray,
+};
 
 /// An Axis-Aligned Bounding Box (AABB) represented by its minimum and maximum points.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Zeroable)]
@@ -210,6 +216,103 @@ impl Boundable for Aabb {
     #[inline(always)]
     fn aabb(&self) -> Aabb {
         *self
+    }
+}
+
+impl Bounds for Aabb {
+    type Point = Vec3A;
+    type MortonSpace = MortonSpace3d;
+
+    type Min = Vec3;
+    type Max = Vec3;
+
+    const EMPTY: Self = Self::INVALID;
+
+    #[inline(always)]
+    fn union(&self, other: &Self) -> Self {
+        Aabb::union(self, other)
+    }
+
+    #[inline(always)]
+    fn intersects(&self, other: &Self) -> bool {
+        self.intersect_aabb(other)
+    }
+
+    #[inline(always)]
+    fn contains(&self, other: &Self) -> bool {
+        (other.min.cmpge(self.min) & other.max.cmple(self.max)).all()
+    }
+
+    #[inline(always)]
+    fn contains_point(&self, point: Vec3A) -> bool {
+        Aabb::contains_point(self, point)
+    }
+
+    #[inline(always)]
+    fn center(&self) -> Vec3A {
+        Aabb::center(self)
+    }
+
+    #[inline(always)]
+    fn center_distance_squared(&self, other: &Self) -> f32 {
+        (self.center() - other.center()).length_squared()
+    }
+
+    #[inline(always)]
+    fn cost(&self) -> f32 {
+        self.half_area()
+    }
+
+    #[inline(always)]
+    fn is_nan(&self) -> bool {
+        self.min.is_nan() || self.max.is_nan()
+    }
+
+    #[inline(always)]
+    fn morton_space(total: &Self) -> MortonSpace3d {
+        let scale = 1.0 / total.diagonal().as_dvec3();
+        MortonSpace3d {
+            scale,
+            offset: -total.min.as_dvec3() * scale,
+        }
+    }
+
+    #[inline(always)]
+    fn morton_u64(&self, space: &MortonSpace3d) -> u64 {
+        morton_encode_u64_unorm(space.unorm(self.center().as_dvec3()))
+    }
+
+    #[inline(always)]
+    fn morton_u128(&self, space: &MortonSpace3d) -> u128 {
+        morton_encode_u128_unorm(space.unorm(self.center().as_dvec3()))
+    }
+
+    #[inline(always)]
+    fn from_node(node: &SmallBvh2Node<Self>) -> Self {
+        // prim_count and first_index are in the padding of the Vec3As, so the node can be directly cast to an Aabb.
+        // Note(Lokathor): (from bytemuck::try_cast_ref()) everything with `align_of` and `size_of` will optimize away
+        // after monomorphization.
+        // Note(Griffin): checked asm and this appears to be correct. Test with:
+
+        // #[unsafe(no_mangle)] pub unsafe extern "C" fn aabb_shim(node: &Bvh2Node) -> Aabb { node.aabb() }
+        // (use basic_bvh2 in black_box in basic_bvh2)
+        // cargo objdump --example basic_bvh2 --release --features small_bvh2_node -- -d --disassemble-symbols=aabb_shim -C
+
+        // 0000000000011a30 <aabb_shim>:
+        // 11a30: 48 89 f8      movq	%rdi, %rax
+        // 11a33: 0f 28 06      movaps	(%rsi), %xmm0
+        // 11a36: 0f 28 4e 10   movaps	0x10(%rsi), %xmm1
+        // 11a3a: 0f 29 4f 10   movaps	%xmm1, 0x10(%rdi)
+        // 11a3e: 0f 29 07      movaps	%xmm0, (%rdi)
+        // 11a41: c3            retq
+
+        *bytemuck::cast_ref(node)
+    }
+
+    #[inline(always)]
+    fn write_to_node(&self, node: &mut SmallBvh2Node<Self>) {
+        node.min = self.min.into();
+        node.max = self.max.into();
     }
 }
 

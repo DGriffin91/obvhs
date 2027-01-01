@@ -9,6 +9,21 @@
 
 use glam::DVec3;
 
+/// Scale and offset for mapping positions inside the total aabb of a bvh to 0.0..=1.0 for morton encoding.
+#[derive(Clone, Copy, Debug)]
+pub struct MortonSpace3d {
+    pub scale: DVec3,
+    pub offset: DVec3,
+}
+
+impl MortonSpace3d {
+    /// Map position to 0.0..=1.0
+    #[inline(always)]
+    pub fn unorm(&self, position: DVec3) -> DVec3 {
+        position * self.scale + self.offset
+    }
+}
+
 #[inline]
 pub fn split_by_3_u32(a: u16) -> u32 {
     let mut x = a as u32 & 0x3ff; // we only look at the first 10 bits
