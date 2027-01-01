@@ -2,7 +2,7 @@ use core::f32;
 
 use crate::{
     Boundable, INVALID,
-    aabb::Aabb,
+    bounds::Bounds,
     bvh2::{Bvh2, Bvh2Node, update_primitives_to_nodes_for_node},
     faststack::{FastStack, HeapStack},
 };
@@ -17,7 +17,7 @@ pub struct SiblingInsertionCandidate {
     index: u32,
 }
 
-impl Bvh2 {
+impl<B: Bounds> Bvh2<B> {
     /// Searches the tree with the greedy descent in [`Bvh2::find_sibling_greedy()`] to find a sibling
     /// for the node being inserted, then attaches it there and refits back up to the root,
     /// performing rotations along the way to help prevent the BVH from degenerating.
@@ -31,7 +31,7 @@ impl Bvh2 {
     ///
     /// # Arguments
     /// * `new_node` - This node must be a leaf and already have a valid `first_index` into `primitive_indices`.
-    pub fn insert_leaf(&mut self, new_node: Bvh2Node) -> usize {
+    pub fn insert_leaf(&mut self, new_node: Bvh2Node<B>) -> usize {
         assert!(new_node.is_leaf());
 
         if self.nodes.is_empty() {
@@ -43,7 +43,7 @@ impl Bvh2 {
 
         self.init_parents_if_uninit();
 
-        let (sibling_id, sibling_depth) = self.find_sibling_greedy(new_node.aabb());
+        let (sibling_id, sibling_depth) = self.find_sibling_greedy(&new_node.aabb());
 
         // Grow by an adjacent pair at the end for the displaced sibling and the new node.
         // The node count is always odd, so the first of the two is always a left sibling.
@@ -71,7 +71,7 @@ impl Bvh2 {
     ///
     /// # Arguments
     /// * `node_id` - The index into self.nodes of the node that is to be removed
-    pub fn remove_leaf(&mut self, node_id: usize) -> Bvh2Node {
+    pub fn remove_leaf(&mut self, node_id: usize) -> Bvh2Node<B> {
         assert!(
             !self.uses_spatial_splits,
             "Removing leaves while using spatial splits is currently unsupported as it would require a mapping \
@@ -182,7 +182,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
     /// # Arguments
     /// * `aabb` - The aabb of the primitive being inserted.
     /// * `primitive_id` - The index of the primitive being inserted.
-    pub fn insert_primitive(&mut self, aabb: Aabb, primitive_id: u32) -> usize {
+    pub fn insert_primitive(&mut self, aabb: B, primitive_id: u32) -> usize {
         self.init_primitives_to_nodes_if_uninit();
         self.init_parents_if_uninit();
         if self.primitives_to_nodes.len() <= primitive_id as usize {
@@ -269,7 +269,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
     ///
     /// # Returns
     /// The index of the newly attached node (always `left_id + 1`).
-    fn attach_leaf(&mut self, new_node: Bvh2Node, sibling_id: usize, left_id: usize) -> usize {
+    fn attach_leaf(&mut self, new_node: Bvh2Node<B>, sibling_id: usize, left_id: usize) -> usize {
         debug_assert!(Bvh2Node::is_left_sibling(left_id));
 
         let new_node_id = left_id + 1;
@@ -277,7 +277,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
 
         // New parent goes in the sibling's position.
         self.nodes[sibling_id] =
-            Bvh2Node::new(new_node.aabb().union(sibling.aabb()), 0, left_id as u32);
+            Bvh2Node::new(new_node.aabb().union(&sibling.aabb()), 0, left_id as u32);
         self.nodes[left_id] = sibling;
         self.nodes[new_node_id] = new_node;
         self.parents[left_id] = sibling_id as u32;
@@ -353,7 +353,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
     /// # Arguments
     /// * `node_id` - The index into `self.nodes` of the leaf being moved.
     /// * `aabb` - The new aabb of the leaf.
-    pub fn move_leaf(&mut self, node_id: usize, aabb: Aabb) -> usize {
+    pub fn move_leaf(&mut self, node_id: usize, aabb: B) -> usize {
         assert!(
             !self.uses_spatial_splits,
             "Moving leaves while using spatial splits is currently unsupported as it would require a mapping \
@@ -373,7 +373,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
         self.init_parents_if_uninit();
 
         let left_id = self.detach_leaf(node_id);
-        let (sibling_id, sibling_depth) = self.find_sibling_greedy(node.aabb());
+        let (sibling_id, sibling_depth) = self.find_sibling_greedy(&node.aabb());
         let new_node_id = self.attach_leaf(node, sibling_id, left_id);
         self.update_max_depth_for_greedy_insertion(sibling_depth);
 
@@ -394,7 +394,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
     /// # Arguments
     /// * `aabb` - The new aabb of the primitive.
     /// * `primitive_id` - The index of the primitive being moved.
-    pub fn move_primitive(&mut self, aabb: Aabb, primitive_id: u32) -> usize {
+    pub fn move_primitive(&mut self, aabb: B, primitive_id: u32) -> usize {
         self.init_primitives_to_nodes_if_uninit();
         self.init_parents_if_uninit();
         let node_id = self.primitives_to_nodes[primitive_id as usize] as usize;
@@ -433,7 +433,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
     ///   don't call `bvh.depth(0)` with each leaf; just let `insert_leaf_precise()` resize the stack as needed.
     pub fn insert_primitive_precise(
         &mut self,
-        aabb: Aabb,
+        aabb: B,
         primitive_id: u32,
         stack: &mut HeapStack<SiblingInsertionCandidate>,
     ) -> usize {
@@ -481,7 +481,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
     ///   don't call `bvh.depth(0)` with each leaf; just let `insert_leaf_precise()` resize the stack as needed.
     pub fn insert_leaf_precise(
         &mut self,
-        new_node: Bvh2Node,
+        new_node: Bvh2Node<B>,
         stack: &mut HeapStack<SiblingInsertionCandidate>,
     ) -> usize {
         assert!(new_node.is_leaf());
@@ -498,14 +498,14 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
         let mut min_cost = f32::MAX;
         let mut best_sibling_candidate_id = 0;
         let mut max_stack_len = 1;
-        let new_node_cost = new_node.aabb().half_area();
+        let new_node_cost = new_node.aabb().cost();
 
         stack.clear();
         let root_aabb = self.nodes[0].aabb();
 
         // Traverse the BVH to find the best sibling
         stack.push(SiblingInsertionCandidate {
-            inherited_cost: root_aabb.union(new_node.aabb()).half_area() - root_aabb.half_area(),
+            inherited_cost: root_aabb.union(&new_node.aabb()).cost() - root_aabb.cost(),
             index: 0,
         });
         while let Some(sibling_candidate) = stack.pop() {
@@ -513,7 +513,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
 
             let candidate = &self.nodes[current_node_index];
 
-            let direct_cost = candidate.aabb().union(new_node.aabb()).half_area();
+            let direct_cost = candidate.aabb().union(&new_node.aabb()).cost();
             let total_cost = direct_cost + sibling_candidate.inherited_cost;
 
             if total_cost < min_cost {
@@ -523,7 +523,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
 
             // If this is not a leaf, it's possible a better cost could be found further down.
             if !candidate.is_leaf() {
-                let inherited_cost = total_cost - candidate.aabb().half_area();
+                let inherited_cost = total_cost - candidate.aabb().cost();
                 let min_subtree_cost = new_node_cost + inherited_cost;
                 if min_subtree_cost < min_cost {
                     stack.push(SiblingInsertionCandidate {
@@ -550,7 +550,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
         // The sibling and new node go on the end.
         let new_sibling_id = self.nodes.len() as u32;
         let new_parent = Bvh2Node::new(
-            new_node.aabb().union(best_sibling_candidate.aabb()),
+            new_node.aabb().union(&best_sibling_candidate.aabb()),
             0,
             new_sibling_id,
         );
@@ -623,19 +623,18 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
     ///
     /// # Arguments
     /// * `aabb` - The aabb of the leaf that is going to be inserted.
-    pub fn find_sibling_greedy(&self, aabb: &Aabb) -> (usize, usize) {
+    pub fn find_sibling_greedy(&self, aabb: &B) -> (usize, usize) {
         // This is based on `b2FindBestSibling` in Box2D by Erin Catto.
 
-        let center = aabb.center();
-        let area = aabb.half_area();
+        let area = aabb.cost();
 
         let root_aabb = self.nodes[0].aabb();
 
         // Area of the node currently being descended into.
-        let mut area_base = root_aabb.half_area();
+        let mut area_base = root_aabb.cost();
 
         // Area of that node once it has been inflated to also contain the new leaf.
-        let mut direct_cost = root_aabb.union(aabb).half_area();
+        let mut direct_cost = root_aabb.union(aabb).cost();
 
         // How much every node from the root down to the current node would have to grow.
         let mut inherited_cost = 0.0;
@@ -668,8 +667,8 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
             let right_is_leaf = right.is_leaf();
             let left_aabb = left.aabb();
             let right_aabb = right.aabb();
-            let left_direct_cost = left_aabb.union(aabb).half_area();
-            let right_direct_cost = right_aabb.union(aabb).half_area();
+            let left_direct_cost = left_aabb.union(aabb).cost();
+            let right_direct_cost = right_aabb.union(aabb).cost();
 
             // Lower bound on the cost of choosing a sibling from the subtree rooted at each child.
             // Left at f32::MAX for leaves since there is nothing below them to descend into.
@@ -686,7 +685,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
                     best_sibling_candidate_depth = depth + 1;
                 }
             } else {
-                left_area = left_aabb.half_area();
+                left_area = left_aabb.cost();
 
                 // Lower bound cost of choosing a sibling from the subtree rooted at the left child.
                 //
@@ -705,7 +704,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
                     best_sibling_candidate_depth = depth + 1;
                 }
             } else {
-                right_area = right_aabb.half_area();
+                right_area = right_aabb.cost();
 
                 // See above for left_lower_cost.
                 right_lower_cost =
@@ -723,8 +722,8 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
             if left_lower_cost == right_lower_cost && !left_is_leaf {
                 // The bounds give no clear choice, which happens when both children
                 // fully contain `aabb`. Fall back to the child whose center is closest.
-                left_lower_cost = (left_aabb.center() - center).length_squared();
-                right_lower_cost = (right_aabb.center() - center).length_squared();
+                left_lower_cost = left_aabb.center_distance_squared(aabb);
+                right_lower_cost = right_aabb.center_distance_squared(aabb);
             }
 
             // Descend into the more promising child.
@@ -786,20 +785,20 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
         let b = self.nodes[b_id];
         let c = self.nodes[c_id];
 
-        let b_area = b.aabb().half_area();
-        let c_area = c.aabb().half_area();
+        let b_area = b.aabb().cost();
+        let c_area = c.aabb().cost();
         let mut best_cost = b_area + c_area;
 
         /// The two slots to swap, the node that ends up with a different pair of children,
         /// and the aabb it ends up with.
-        struct RotationCandidate {
+        struct RotationCandidate<B: Bounds> {
             from: usize,
             to: usize,
             refit_id: usize,
-            refit_aabb: Aabb,
+            refit_aabb: B,
         }
 
-        let mut best_rotation: Option<RotationCandidate> = None;
+        let mut best_rotation: Option<RotationCandidate<B>> = None;
 
         if !c.is_leaf() {
             let f_id = c.first_index as usize;
@@ -816,8 +815,8 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
             //          b   g
             //         / \
             //        d   e
-            let aabb_bg = b.aabb().union(g_aabb);
-            let cost_bf = b_area + aabb_bg.half_area();
+            let aabb_bg = b.aabb().union(&g_aabb);
+            let cost_bf = b_area + aabb_bg.cost();
             if cost_bf < best_cost {
                 best_cost = cost_bf;
                 best_rotation = Some(RotationCandidate {
@@ -837,8 +836,8 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
             //          f   b
             //             / \
             //            d   e
-            let aabb_bf = b.aabb().union(f_aabb);
-            let cost_bg = b_area + aabb_bf.half_area();
+            let aabb_bf = b.aabb().union(&f_aabb);
+            let cost_bg = b_area + aabb_bf.cost();
             if cost_bg < best_cost {
                 best_cost = cost_bg;
                 best_rotation = Some(RotationCandidate {
@@ -865,8 +864,8 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
             //   c   e
             //  / \
             // f   g
-            let aabb_ce = c.aabb().union(e_aabb);
-            let cost_cd = c_area + aabb_ce.half_area();
+            let aabb_ce = c.aabb().union(&e_aabb);
+            let cost_cd = c_area + aabb_ce.cost();
             if cost_cd < best_cost {
                 best_cost = cost_cd;
                 best_rotation = Some(RotationCandidate {
@@ -886,8 +885,8 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
             //   d   c
             //      / \
             //     f   g
-            let aabb_cd = c.aabb().union(d_aabb);
-            let cost_ce = c_area + aabb_cd.half_area();
+            let aabb_cd = c.aabb().union(&d_aabb);
+            let cost_ce = c_area + aabb_cd.cost();
             if cost_ce < best_cost {
                 // Last candidate, so best_cost doesn't need to be updated.
                 best_rotation = Some(RotationCandidate {
@@ -954,11 +953,11 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
         loop {
             let node = self.nodes[index];
             if !node.is_leaf() {
-                let first_child_bbox = *self.nodes[node.first_index as usize].aabb();
-                let second_child_bbox = *self.nodes[node.first_index as usize + 1].aabb();
+                let first_child_bbox = self.nodes[node.first_index as usize].aabb();
+                let second_child_bbox = self.nodes[node.first_index as usize + 1].aabb();
                 let new_aabb = first_child_bbox.union(&second_child_bbox);
 
-                let aabb_unchanged = self.nodes[index].aabb() == &new_aabb;
+                let aabb_unchanged = self.nodes[index].aabb() == new_aabb;
 
                 self.nodes[index].set_aabb(new_aabb);
 
@@ -1022,7 +1021,7 @@ from one primitive to multiple nodes in `Bvh2::primitives_to_nodes`."
 /// Dramatically slower at building than ploc. Rotations keep the tree from degenerating
 /// as primitives are inserted.
 #[doc(hidden)]
-pub fn build_bvh2_by_precise_insertion<T: Boundable>(primitives: &[T]) -> Bvh2 {
+pub fn build_bvh2_by_precise_insertion<B: Bounds, T: Boundable<B>>(primitives: &[T]) -> Bvh2<B> {
     let mut bvh = Bvh2::default();
 
     let mut stack = HeapStack::new_with_capacity(1000);
@@ -1051,7 +1050,7 @@ pub fn build_bvh2_by_precise_insertion<T: Boundable>(primitives: &[T]) -> Bvh2 {
 /// than [`build_bvh2_by_precise_insertion()`]. Rotations keep the tree from degenerating
 /// as primitives are inserted.
 #[doc(hidden)]
-pub fn build_bvh2_by_insertion<T: Boundable>(primitives: &[T]) -> Bvh2 {
+pub fn build_bvh2_by_insertion<B: Bounds, T: Boundable<B>>(primitives: &[T]) -> Bvh2<B> {
     let mut bvh = Bvh2::default();
 
     for prim_id in 0..primitives.len() {
@@ -1069,7 +1068,7 @@ pub fn build_bvh2_by_insertion<T: Boundable>(primitives: &[T]) -> Bvh2 {
 /// Just here to for testing/benchmarking/validating leaf removal and insertion. See reinsertion.rs if you want to
 /// optimize a BVH2. This currently tends to make a good BVH slower despite applying rotations during insertion.
 #[doc(hidden)]
-pub fn slow_leaf_reinsertion(bvh: &mut Bvh2) {
+pub fn slow_leaf_reinsertion<B: Bounds>(bvh: &mut Bvh2<B>) {
     let mut stack = HeapStack::new_with_capacity(1000);
     for node_id in 1..bvh.nodes.len() {
         if bvh.nodes.len() <= node_id {
@@ -1097,7 +1096,9 @@ mod tests {
     use glam::vec3a;
 
     use super::*;
-    use crate::{BvhBuildParams, bvh2::builder::build_bvh2, test_util::geometry::demoscene};
+    use crate::{
+        BvhBuildParams, aabb::Aabb, bvh2::builder::build_bvh2, test_util::geometry::demoscene,
+    };
 
     /// `count` unit boxes laid out in sorted order along a line.
     /// This is the input that degenerates a rotation-free insertion build into a list.
@@ -1274,7 +1275,7 @@ mod tests {
         // Grow every leaf, then refit the whole bvh.
         for node in &mut bvh.nodes {
             if node.is_leaf() {
-                let mut aabb = *node.aabb();
+                let mut aabb = node.aabb();
                 aabb.max += 0.1;
                 node.set_aabb(aabb);
             }
@@ -1286,9 +1287,9 @@ mod tests {
             if !node.is_leaf() {
                 let children_aabb = bvh.nodes[node.first_index as usize]
                     .aabb()
-                    .union(bvh.nodes[node.first_index as usize + 1].aabb());
+                    .union(&bvh.nodes[node.first_index as usize + 1].aabb());
                 assert_eq!(
-                    *node.aabb(),
+                    node.aabb(),
                     children_aabb,
                     "node {node_id} does not fit its children after refit_all()"
                 );
@@ -1353,10 +1354,10 @@ mod tests {
         bvh.init_parents_if_uninit();
 
         for node_id in 0..bvh.nodes.len() {
-            let aabb = *bvh.nodes[node_id].aabb();
+            let aabb = bvh.nodes[node_id].aabb();
             bvh.rotate_node(node_id);
             assert_eq!(
-                *bvh.nodes[node_id].aabb(),
+                bvh.nodes[node_id].aabb(),
                 aabb,
                 "rotating node {node_id} changed its aabb"
             );
@@ -1411,7 +1412,7 @@ mod tests {
         aabb.max += 1.0;
         assert_eq!(bvh.move_leaf(0, aabb), 0);
         assert_eq!(bvh.nodes.len(), 1);
-        assert_eq!(*bvh.nodes[0].aabb(), aabb);
+        assert_eq!(bvh.nodes[0].aabb(), aabb);
 
         bvh.insert_primitive(tris[1].aabb(), 1);
         bvh.move_primitive(tris[0].aabb(), 0);

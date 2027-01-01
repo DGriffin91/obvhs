@@ -76,7 +76,7 @@ impl<'a> Bvh2Converter<'a> {
         let mut node = self.nodes[node_index_bvh8];
         let aabb = self.bvh2.nodes[node_index_bvh2].aabb();
         if let Some(exact_node_aabbs) = &mut self.exact_node_aabbs {
-            exact_node_aabbs[node_index_bvh8] = *aabb;
+            exact_node_aabbs[node_index_bvh8] = aabb;
         }
 
         let node_p = aabb.min;
@@ -503,7 +503,7 @@ pub fn bvh2_to_cwbvh(
     CwBvh {
         nodes: converter.nodes,
         primitive_indices: converter.primitive_indices,
-        total_aabb: *bvh2.nodes[0].aabb(),
+        total_aabb: bvh2.nodes[0].aabb(),
         exact_node_aabbs: converter.exact_node_aabbs,
         uses_spatial_splits: bvh2.uses_spatial_splits,
     }

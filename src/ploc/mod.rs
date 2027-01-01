@@ -11,7 +11,6 @@ pub mod rebuild;
 use std::{f32, mem};
 
 use bytemuck::{Pod, Zeroable, cast_slice_mut, zeroed_vec};
-use glam::DVec3;
 use rdst::RadixKey;
 
 #[cfg(feature = "parallel")]
@@ -27,32 +26,31 @@ use rayon::{
 use rdst::RadixSort;
 
 use crate::bvh2::DEFAULT_MAX_STACK_DEPTH;
-use crate::ploc::morton::{morton_encode_u64_unorm, morton_encode_u128_unorm};
 use crate::{Boundable, bvh2::node::Bvh2Node};
-use crate::{aabb::Aabb, bvh2::Bvh2};
+use crate::{aabb::Aabb, bounds::Bounds, bvh2::Bvh2};
 
 #[derive(Clone)]
-pub struct PlocBuilder {
-    pub current_nodes: Vec<Bvh2Node>,
-    pub next_nodes: Vec<Bvh2Node>,
+pub struct PlocBuilder<B: Bounds = Aabb> {
+    pub current_nodes: Vec<Bvh2Node<B>>,
+    pub next_nodes: Vec<Bvh2Node<B>>,
 
     // Enough space/align for Morton64 or Morton128. If this is updated make sure to also update anything that uses it.
     // As things depend on it being exactly Vec<[u128; 2]>
     pub mortons: Vec<[u128; 2]>,
 
     #[cfg(feature = "parallel")]
-    pub local_aabbs: Vec<Aabb>,
+    pub local_aabbs: Vec<B>,
 }
 
-impl Default for PlocBuilder {
+impl<B: Bounds> Default for PlocBuilder<B> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl PlocBuilder {
+impl<B: Bounds> PlocBuilder<B> {
     /// Initialize a ploc builder. After initial building, keep around this builder to reuse the associated allocations.
-    pub fn new() -> PlocBuilder {
+    pub fn new() -> Self {
         crate::scope!("preallocate_builder");
         PlocBuilder {
             current_nodes: Vec::new(),
@@ -66,7 +64,7 @@ impl PlocBuilder {
 
     /// Initialize a ploc builder with pre-allocated capacity for building a bvh with prim_count.
     /// After initial building, keep around this builder to reuse the associated allocations.
-    pub fn with_capacity(prim_count: usize) -> PlocBuilder {
+    pub fn with_capacity(prim_count: usize) -> Self {
         crate::scope!("preallocate_builder");
         PlocBuilder {
             current_nodes: zeroed_vec(prim_count),
@@ -92,14 +90,14 @@ impl PlocBuilder {
     ///   found more often, since the nodes need to both agree to become paired. This also seems to occasionally
     ///   result in an overall better bvh structure.
     #[inline]
-    pub fn build<T: Boundable>(
+    pub fn build<T: Boundable<B>>(
         &mut self,
         search_distance: PlocSearchDistance,
         aabbs: &[T],
         indices: Vec<u32>,
         sort_precision: SortPrecision,
         search_depth_threshold: usize,
-    ) -> Bvh2 {
+    ) -> Bvh2<B> {
         let mut bvh = Bvh2::zeroed(aabbs.len());
         self.build_with_bvh(
             &mut bvh,
@@ -126,9 +124,9 @@ impl PlocBuilder {
     ///   This pairs are initially found more quickly since it doesn't need to search as far, and they are also
     ///   found more often, since the nodes need to both agree to become paired. This also seems to occasionally
     ///   result in an overall better bvh structure.
-    pub fn build_with_bvh<T: Boundable>(
+    pub fn build_with_bvh<T: Boundable<B>>(
         &mut self,
-        bvh: &mut Bvh2,
+        bvh: &mut Bvh2<B>,
         search_distance: PlocSearchDistance,
         aabbs: &[T],
         indices: Vec<u32>,
@@ -166,9 +164,9 @@ impl PlocBuilder {
     ///   just use SEARCH_DISTANCE.
     ///
     /// SEARCH_DISTANCE should be <= 32
-    pub fn build_ploc<const SEARCH_DISTANCE: usize, T: Boundable>(
+    pub fn build_ploc<const SEARCH_DISTANCE: usize, T: Boundable<B>>(
         &mut self,
-        bvh: &mut Bvh2,
+        bvh: &mut Bvh2<B>,
         aabbs: &[T],
         indices: Vec<u32>,
         sort_precision: SortPrecision,
@@ -185,11 +183,9 @@ impl PlocBuilder {
         }
 
         #[inline]
-        fn init_node(prim_index: &u32, aabb: Aabb, local_aabb: &mut Aabb) -> Bvh2Node {
-            local_aabb.extend(aabb.min);
-            local_aabb.extend(aabb.max);
-            debug_assert!(!aabb.min.is_nan());
-            debug_assert!(!aabb.max.is_nan());
+        fn init_node<B: Bounds>(prim_index: &u32, aabb: B, local_aabb: &mut B) -> Bvh2Node<B> {
+            *local_aabb = local_aabb.union(&aabb);
+            debug_assert!(!aabb.is_nan());
             Bvh2Node::new(aabb, 1, *prim_index)
         }
 
@@ -212,7 +208,7 @@ impl PlocBuilder {
                 .enumerate()
                 .chunks(chunk_size);
 
-            self.local_aabbs.resize(chunks.len(), Aabb::empty());
+            self.local_aabbs.resize(chunks.len(), B::EMPTY);
 
             chunks
                 .zip(self.local_aabbs.par_iter_mut())
@@ -222,16 +218,15 @@ impl PlocBuilder {
                     }
                 });
 
-            let mut total = Aabb::empty();
-            for local_aabb in self.local_aabbs.iter_mut() {
-                total.extend(local_aabb.min);
-                total.extend(local_aabb.max);
+            let mut total = B::EMPTY;
+            for local_aabb in self.local_aabbs.iter() {
+                total = total.union(local_aabb);
             }
             total_aabb = Some(total);
         }
 
         if total_aabb.is_none() {
-            let mut total = Aabb::empty();
+            let mut total = B::EMPTY;
             self.current_nodes
                 .iter_mut()
                 .zip(&bvh.primitive_indices)
@@ -257,8 +252,8 @@ impl PlocBuilder {
     /// They must always be removed in pairs with the starting on an odd number. See PlocBuilder::partial_rebuild()
     pub fn build_ploc_from_leaves<const SEARCH_DISTANCE: usize, const REBUILD: bool>(
         &mut self,
-        bvh: &mut Bvh2,
-        total_aabb: Aabb,
+        bvh: &mut Bvh2<B>,
+        total_aabb: B,
         sort_precision: SortPrecision,
         search_depth_threshold: usize,
     ) {
@@ -284,8 +279,7 @@ impl PlocBuilder {
             nodes_count
         };
 
-        let scale = 1.0 / total_aabb.diagonal().as_dvec3();
-        let offset = -total_aabb.min.as_dvec3() * scale;
+        let morton_space = B::morton_space(&total_aabb);
 
         let mortons_size = match sort_precision {
             SortPrecision::U128 => prim_count,
@@ -299,8 +293,7 @@ impl PlocBuilder {
             &mut self.current_nodes,
             &mut self.next_nodes,
             &mut self.mortons,
-            scale,
-            offset,
+            &morton_space,
         );
         mem::swap(&mut self.current_nodes, &mut self.next_nodes);
 
@@ -331,8 +324,8 @@ impl PlocBuilder {
                 let calculate_costs = |(i, merge_n): (usize, &mut i8)| {
                     let cost = self.current_nodes[i]
                         .aabb()
-                        .union(self.current_nodes[i + 1].aabb())
-                        .half_area();
+                        .union(&self.current_nodes[i + 1].aabb())
+                        .cost();
                     *merge_n = if last_cost < cost { -1 } else { 1 };
                     last_cost = cost;
                 };
@@ -350,15 +343,15 @@ impl PlocBuilder {
                         } else {
                             self.current_nodes[start - 1]
                                 .aabb()
-                                .union(self.current_nodes[start].aabb())
-                                .half_area()
+                                .union(&self.current_nodes[start].aabb())
+                                .cost()
                         };
                         for (local_n, merge_n) in chunk.iter_mut().enumerate() {
                             let i = local_n + start;
                             let cost = self.current_nodes[i]
                                 .aabb()
-                                .union(self.current_nodes[i + 1].aabb())
-                                .half_area();
+                                .union(&self.current_nodes[i + 1].aabb())
+                                .cost();
                             *merge_n = if last_cost < cost { -1 } else { 1 };
                             last_cost = cost;
                         }
@@ -471,7 +464,7 @@ impl PlocBuilder {
 
                 // Create the parent node and place it in the array for the next iteration
                 self.next_nodes[next_nodes_idx] =
-                    Bvh2Node::new(left.aabb().union(right.aabb()), 0, first_child as u32);
+                    Bvh2Node::new(left.aabb().union(&right.aabb()), 0, first_child as u32);
                 next_nodes_idx += 1;
 
                 if SEARCH_DISTANCE == 1 && index_offset == 1 {
@@ -505,7 +498,11 @@ impl PlocBuilder {
 
 // For reference/testing
 #[allow(dead_code)]
-fn find_best_node_basic(index: usize, nodes: &[Bvh2Node], search_distance: usize) -> i8 {
+fn find_best_node_basic<B: Bounds>(
+    index: usize,
+    nodes: &[Bvh2Node<B>],
+    search_distance: usize,
+) -> i8 {
     let mut best_node = index;
     let mut best_cost = f32::INFINITY;
 
@@ -517,7 +514,7 @@ fn find_best_node_basic(index: usize, nodes: &[Bvh2Node], search_distance: usize
         if other == index {
             continue;
         }
-        let cost = our_aabb.union(nodes[other].aabb()).half_area();
+        let cost = our_aabb.union(&nodes[other].aabb()).cost();
         if cost <= best_cost {
             best_node = other;
             best_cost = cost;
@@ -585,7 +582,12 @@ impl<const SEARCH_DISTANCE: usize> SearchCache<SEARCH_DISTANCE> {
     }
 
     #[allow(dead_code)]
-    fn find_best_node_parallel(&mut self, index: usize, i: usize, nodes: &[Bvh2Node]) -> i8 {
+    fn find_best_node_parallel<B: Bounds>(
+        &mut self,
+        index: usize,
+        i: usize,
+        nodes: &[Bvh2Node<B>],
+    ) -> i8 {
         let mut best_node = index;
         let mut best_cost = f32::INFINITY;
 
@@ -598,7 +600,7 @@ impl<const SEARCH_DISTANCE: usize> SearchCache<SEARCH_DISTANCE> {
             // n = SEARCH_DISTANCE slots in the cache won't have been filled yet.
             // (TODO this could be tighter, using more of the cache within the n = SEARCH_DISTANCE range as it's filled)
             let area = if i <= SEARCH_DISTANCE {
-                our_aabb.union(nodes[other].aabb()).half_area()
+                our_aabb.union(&nodes[other].aabb()).cost()
             } else {
                 self.back(index, other)
             };
@@ -610,7 +612,7 @@ impl<const SEARCH_DISTANCE: usize> SearchCache<SEARCH_DISTANCE> {
         }
 
         ((index + 1)..end).for_each(|other| {
-            let cost = our_aabb.union(nodes[other].aabb()).half_area();
+            let cost = our_aabb.union(&nodes[other].aabb()).cost();
             *self.front(index, other) = cost;
             if cost <= best_cost {
                 best_node = other;
@@ -621,7 +623,7 @@ impl<const SEARCH_DISTANCE: usize> SearchCache<SEARCH_DISTANCE> {
         (best_node as i64 - index as i64) as i8
     }
 
-    fn find_best_node(&mut self, index: usize, nodes: &[Bvh2Node]) -> i8 {
+    fn find_best_node<B: Bounds>(&mut self, index: usize, nodes: &[Bvh2Node<B>]) -> i8 {
         let mut best_node = index;
         let mut best_cost = f32::INFINITY;
 
@@ -638,7 +640,7 @@ impl<const SEARCH_DISTANCE: usize> SearchCache<SEARCH_DISTANCE> {
 
         let our_aabb = nodes[index].aabb();
         ((index + 1)..end).for_each(|other| {
-            let cost = our_aabb.union(nodes[other].aabb()).half_area();
+            let cost = our_aabb.union(&nodes[other].aabb()).cost();
             *self.front(index, other) = cost;
             if cost <= best_cost {
                 best_node = other;
@@ -661,23 +663,22 @@ pub enum SortPrecision {
 }
 
 impl SortPrecision {
-    fn sort_nodes(
+    fn sort_nodes<B: Bounds>(
         &self,
-        nodes: &mut [Bvh2Node],
-        sorted: &mut [Bvh2Node],
+        nodes: &mut [Bvh2Node<B>],
+        sorted: &mut [Bvh2Node<B>],
         mortons_allocation: &mut [[u128; 2]],
-        scale: DVec3,
-        offset: DVec3,
+        space: &B::MortonSpace,
     ) {
         match self {
             SortPrecision::U128 => {
                 let mortons = cast_slice_mut(mortons_allocation);
-                sort_nodes_by_morton::<Morton128>(*self, nodes, sorted, mortons, scale, offset)
+                sort_nodes_by_morton::<Morton128, B>(*self, nodes, sorted, mortons, space)
             }
             SortPrecision::U64 => {
                 let smaller: &mut [u128] = cast_slice_mut(mortons_allocation);
                 let mortons = cast_slice_mut(&mut smaller[..nodes.len()]);
-                sort_nodes_by_morton::<Morton64>(*self, nodes, sorted, mortons, scale, offset)
+                sort_nodes_by_morton::<Morton64, B>(*self, nodes, sorted, mortons, space)
             }
         }
     }
@@ -717,7 +718,7 @@ impl RadixKey for Morton64 {
 }
 
 trait MortonCode: RadixKey + Send + Sync + Copy {
-    fn new(index: usize, center: DVec3) -> Self;
+    fn new<B: Bounds>(index: usize, bounds: &B, space: &B::MortonSpace) -> Self;
     fn index(&self) -> usize;
     fn code64(&self) -> u64;
     fn code128(&self) -> u128;
@@ -725,10 +726,10 @@ trait MortonCode: RadixKey + Send + Sync + Copy {
 
 impl MortonCode for Morton128 {
     #[inline(always)]
-    fn new(index: usize, center: DVec3) -> Self {
+    fn new<B: Bounds>(index: usize, bounds: &B, space: &B::MortonSpace) -> Self {
         Morton128 {
             index: index as u64,
-            code: morton_encode_u128_unorm(center),
+            code: bounds.morton_u128(space),
             padding: Default::default(),
         }
     }
@@ -748,10 +749,10 @@ impl MortonCode for Morton128 {
 
 impl MortonCode for Morton64 {
     #[inline(always)]
-    fn new(index: usize, center: DVec3) -> Self {
+    fn new<B: Bounds>(index: usize, bounds: &B, space: &B::MortonSpace) -> Self {
         Morton64 {
             index: index as u64,
-            code: morton_encode_u64_unorm(center),
+            code: bounds.morton_u64(space),
         }
     }
     #[inline(always)]
@@ -768,20 +769,18 @@ impl MortonCode for Morton64 {
     }
 }
 
-fn sort_nodes_by_morton<M: MortonCode>(
+fn sort_nodes_by_morton<M: MortonCode, B: Bounds>(
     precision: SortPrecision,
-    nodes: &mut [Bvh2Node],
-    sorted_nodes: &mut [Bvh2Node],
+    nodes: &mut [Bvh2Node<B>],
+    sorted_nodes: &mut [Bvh2Node<B>],
     mortons: &mut [M],
-    scale: DVec3,
-    offset: DVec3,
+    space: &B::MortonSpace,
 ) {
     crate::scope!("sort_nodes");
     let nodes_count = nodes.len();
 
-    let gen_mort = |(index, (morton, leaf)): (usize, (&mut M, &Bvh2Node))| {
-        let center = leaf.aabb().center().as_dvec3() * scale + offset;
-        *morton = M::new(index, center);
+    let gen_mort = |(index, (morton, leaf)): (usize, (&mut M, &Bvh2Node<B>))| {
+        *morton = M::new(index, &leaf.aabb(), space);
     };
 
     #[cfg(feature = "parallel")]
@@ -826,7 +825,7 @@ fn sort_nodes_by_morton<M: MortonCode>(
         };
     }
 
-    let remap = |(n, m): (&mut Bvh2Node, &M)| *n = nodes[m.index()];
+    let remap = |(n, m): (&mut Bvh2Node<B>, &M)| *n = nodes[m.index()];
 
     #[cfg(feature = "parallel")]
     {

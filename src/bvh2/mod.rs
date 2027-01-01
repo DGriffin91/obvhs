@@ -8,7 +8,6 @@ pub mod node;
 pub mod reinsertion;
 
 use bytemuck::zeroed_vec;
-use glam::Vec3A;
 use node::Bvh2Node;
 
 use std::{
@@ -21,19 +20,23 @@ use reinsertion::find_reinsertion;
 use crate::{
     Boundable, INVALID,
     aabb::Aabb,
+    bounds::Bounds,
     fast_stack,
     faststack::FastStack,
     ray::{Ray, RayHit},
 };
 
 /// A binary BVH
+///
+/// Uses [`Aabb`] by default, but can be built from any type that implements [`Bounds`].
+/// Ray traversal is only available with [`Aabb`].
 #[derive(Clone)]
-pub struct Bvh2 {
+pub struct Bvh2<B: Bounds = Aabb> {
     /// List of nodes contained in this bvh. first_index in Bvh2Node for inner nodes indexes into this list. This list
     /// fully represents the BVH tree. The other fields in this struct provide additional information that allow the BVH
     /// to be manipulated more efficiently, but are not actually part of the BVH itself. The only other critical field is
     /// `primitive_indices`, assuming the BVH is not using a direct mapping.
-    pub nodes: Vec<Bvh2Node>,
+    pub nodes: Vec<Bvh2Node<B>>,
 
     /// Mapping from bvh primitive indices to original input indices
     /// The reason for this mapping is that if multiple primitives are contained in a node, they need to have their
@@ -87,7 +90,7 @@ pub struct Bvh2 {
 
 pub const DEFAULT_MAX_STACK_DEPTH: usize = 96;
 
-impl Default for Bvh2 {
+impl<B: Bounds> Default for Bvh2<B> {
     fn default() -> Self {
         Self {
             nodes: Default::default(),
@@ -102,7 +105,7 @@ impl Default for Bvh2 {
     }
 }
 
-impl Bvh2 {
+impl<B: Bounds> Bvh2<B> {
     /// Reset BVH while keeping allocations for rebuild. Note: results in an invalid bvh until rebuilt.
     pub fn reset_for_reuse(&mut self, prim_count: usize, indices: Option<Vec<u32>>) {
         let nodes_count = (2 * prim_count as i64 - 1).max(0) as usize;
@@ -134,7 +137,10 @@ impl Bvh2 {
             uses_spatial_splits: Default::default(),
         }
     }
+}
 
+/// Ray traversal, only available with [`Aabb`].
+impl Bvh2<Aabb> {
     /// Traverse the bvh for a given `Ray`. Returns the closest intersected primitive.
     ///
     /// # Arguments
@@ -357,20 +363,22 @@ impl Bvh2 {
             }
         }
     }
+}
 
+impl<B: Bounds> Bvh2<B> {
     /// Traverse the BVH with an Aabb. fn `eval` is called for nodes that intersect `aabb`
     /// The bvh (self) and the current node index is passed into fn `eval`
     /// Note each node may have multiple primitives. `node.first_index` is the index of the first primitive.
     /// `node.prim_count` is the quantity of primitives contained in the given node.
     /// Return false from eval to halt traversal
-    pub fn aabb_traverse<F: FnMut(&Self, u32) -> bool>(&self, aabb: Aabb, mut eval: F) {
+    pub fn aabb_traverse<F: FnMut(&Self, u32) -> bool>(&self, aabb: B, mut eval: F) {
         if self.nodes.is_empty() {
             return;
         }
 
         let root_node = &self.nodes[0];
         if root_node.is_leaf() {
-            if root_node.aabb().intersect_aabb(&aabb) {
+            if root_node.aabb().intersects(&aabb) {
                 eval(self, 0);
             }
             return;
@@ -381,7 +389,7 @@ impl Bvh2 {
             while let Some(node_index) = stack.pop() {
                 // Left
                 let node = &self.nodes[node_index as usize];
-                if node.aabb().intersect_aabb(&aabb) {
+                if node.aabb().intersects(&aabb) {
                     if node.is_leaf() {
                         if !eval(self, node_index) {
                             return;
@@ -394,7 +402,7 @@ impl Bvh2 {
                 // Right
                 let node_index = node_index + 1;
                 let node = &self.nodes[node_index as usize];
-                if node.aabb().intersect_aabb(&aabb) {
+                if node.aabb().intersects(&aabb) {
                     if node.is_leaf() {
                         if !eval(self, node_index) {
                             return;
@@ -412,7 +420,7 @@ impl Bvh2 {
     /// Note each node may have multiple primitives. `node.first_index` is the index of the first primitive.
     /// `node.prim_count` is the quantity of primitives contained in the given node.
     /// Return false from eval to halt traversal
-    pub fn point_traverse<F: FnMut(&Self, u32) -> bool>(&self, point: Vec3A, mut eval: F) {
+    pub fn point_traverse<F: FnMut(&Self, u32) -> bool>(&self, point: B::Point, mut eval: F) {
         if self.nodes.is_empty() {
             return;
         }
@@ -464,7 +472,7 @@ impl Bvh2 {
         if self.nodes.len() < 2 {
             return;
         }
-        let mut new_nodes: Vec<Bvh2Node> = Vec::with_capacity(self.nodes.len());
+        let mut new_nodes: Vec<Bvh2Node<B>> = Vec::with_capacity(self.nodes.len());
         let mut mapping = vec![0; self.nodes.len()]; // Map from where n node used to be to where it is now
         let mut stack = Vec::new();
         stack.push(self.nodes[0].first_index);
@@ -535,8 +543,8 @@ impl Bvh2 {
             for node_id in (0..self.nodes.len()).rev() {
                 let node = &self.nodes[node_id];
                 if !node.is_leaf() {
-                    let first_child_bbox = *self.nodes[node.first_index as usize].aabb();
-                    let second_child_bbox = *self.nodes[node.first_index as usize + 1].aabb();
+                    let first_child_bbox = self.nodes[node.first_index as usize].aabb();
+                    let second_child_bbox = self.nodes[node.first_index as usize + 1].aabb();
                     self.nodes[node_id].set_aabb(first_child_bbox.union(&second_child_bbox));
                 }
             }
@@ -559,8 +567,8 @@ impl Bvh2 {
                 for node_id in reverse_stack.iter().rev() {
                     let node = &self.nodes[*node_id as usize];
                     if !node.is_leaf() {
-                        let first_child_bbox = *self.nodes[node.first_index as usize].aabb();
-                        let second_child_bbox = *self.nodes[node.first_index as usize + 1].aabb();
+                        let first_child_bbox = self.nodes[node.first_index as usize].aabb();
+                        let second_child_bbox = self.nodes[node.first_index as usize + 1].aabb();
                         self.nodes[*node_id as usize]
                             .set_aabb(first_child_bbox.union(&second_child_bbox));
                     }
@@ -579,12 +587,12 @@ impl Bvh2 {
     /// Compute the mapping from a given node index to that node's parent for each node in the bvh and update local
     /// cache.
     pub fn update_parents(&mut self) {
-        Bvh2::compute_parents(&self.nodes, &mut self.parents);
+        Self::compute_parents(&self.nodes, &mut self.parents);
     }
 
     /// Compute the mapping from a given node index to that node's parent for each node in the bvh, takes a Vec to allow
     /// reusing the allocation.
-    pub fn compute_parents(nodes: &[Bvh2Node], parents: &mut Vec<u32>) {
+    pub fn compute_parents(nodes: &[Bvh2Node<B>], parents: &mut Vec<u32>) {
         parents.resize(nodes.len(), 0);
 
         if nodes.is_empty() {
@@ -637,7 +645,7 @@ impl Bvh2 {
             );
         }
 
-        Bvh2::compute_primitives_to_nodes(
+        Self::compute_primitives_to_nodes(
             &self.nodes,
             &self.primitive_indices,
             &mut self.primitives_to_nodes,
@@ -646,7 +654,7 @@ impl Bvh2 {
 
     /// Compute the mapping from primitive index to node index. Takes a Vec to allow reusing the allocation.
     pub fn compute_primitives_to_nodes(
-        nodes: &[Bvh2Node],
+        nodes: &[Bvh2Node<B>],
         primitive_indices: &[u32],
         primitives_to_nodes: &mut Vec<u32>,
     ) {
@@ -705,8 +713,8 @@ impl Bvh2 {
         loop {
             let node = &self.nodes[index];
             if !node.is_leaf() {
-                let first_child_bbox = *self.nodes[node.first_index as usize].aabb();
-                let second_child_bbox = *self.nodes[node.first_index as usize + 1].aabb();
+                let first_child_bbox = self.nodes[node.first_index as usize].aabb();
+                let second_child_bbox = self.nodes[node.first_index as usize + 1].aabb();
                 self.nodes[index].set_aabb(first_child_bbox.union(&second_child_bbox));
             }
             if index == 0 {
@@ -728,9 +736,9 @@ impl Bvh2 {
             if !node.is_leaf() {
                 let first_child_bbox = self.nodes[node.first_index as usize].aabb();
                 let second_child_bbox = self.nodes[node.first_index as usize + 1].aabb();
-                let new_aabb = first_child_bbox.union(second_child_bbox);
+                let new_aabb = first_child_bbox.union(&second_child_bbox);
                 let node = &mut self.nodes[index];
-                if node.aabb() == &new_aabb {
+                if node.aabb() == new_aabb {
                     same_count += 1;
                     #[cfg(not(debug_assertions))]
                     if same_count == 2 {
@@ -766,7 +774,7 @@ impl Bvh2 {
     ///
     /// `node` must be the node that now occupies the `node_id` slot of `Bvh2::nodes`.
     #[inline]
-    pub fn relink_node(&mut self, node: &Bvh2Node, node_id: usize) {
+    pub fn relink_node(&mut self, node: &Bvh2Node<B>, node_id: usize) {
         debug_assert_eq!(node.first_index, self.nodes[node_id].first_index);
         debug_assert_eq!(node.prim_count, self.nodes[node_id].prim_count);
         if node.is_leaf() {
@@ -786,7 +794,7 @@ impl Bvh2 {
 
     /// Update node aabb and refit the BVH working up the tree from this node.
     #[inline]
-    pub fn resize_node(&mut self, node_id: usize, aabb: Aabb) {
+    pub fn resize_node(&mut self, node_id: usize, aabb: B) {
         self.nodes[node_id].set_aabb(aabb);
         self.refit_from_fast(node_id);
     }
@@ -817,7 +825,7 @@ impl Bvh2 {
     /// tight_fit: Requires that children nodes and primitives fit tightly in parents. This is ignored for primitives
     ///     if the bvh uses spatial splits (tight_fit can still be set to `true`). This was added for validating
     ///     refit_all().
-    pub fn validate<T: Boundable>(
+    pub fn validate<T: Boundable<B>>(
         &self,
         primitives: &[T],
         direct_layout: bool,
@@ -896,7 +904,7 @@ impl Bvh2 {
             // Assert that children are always ordered after parents in self.nodes
             let mut temp_parents = vec![];
             let parents = if self.parents.is_empty() {
-                Bvh2::compute_parents(&self.nodes, &mut temp_parents);
+                Self::compute_parents(&self.nodes, &mut temp_parents);
                 &temp_parents
             } else {
                 &self.parents
@@ -910,7 +918,7 @@ impl Bvh2 {
         result
     }
 
-    pub fn validate_impl<T: Boundable>(
+    pub fn validate_impl<T: Boundable<B>>(
         &self,
         primitives: &[T],
         result: &mut Bvh2ValidationResult,
@@ -931,8 +939,7 @@ impl Bvh2 {
         }
 
         assert!(
-            node.aabb().min.cmpge(parent_aabb.min).all()
-                && node.aabb().max.cmple(parent_aabb.max).all(),
+            parent_aabb.contains(&node.aabb()),
             "Child {} does not fit in parent {}:\nchild:  {:?}\nparent: {:?}",
             node_index,
             parent_index,
@@ -947,7 +954,7 @@ impl Bvh2 {
             } else {
                 result.leaves_at_depth.insert(current_depth, 1);
             }
-            let mut temp_aabb = Aabb::empty();
+            let mut temp_aabb = B::EMPTY;
             for i in 0..node.prim_count {
                 result.prim_count += 1;
                 let mut prim_index = (node.first_index + i) as usize;
@@ -966,8 +973,7 @@ impl Bvh2 {
                     let prim_aabb = primitives[prim_index].aabb();
                     temp_aabb = temp_aabb.union(&prim_aabb);
                     assert!(
-                        prim_aabb.min.cmpge(node.aabb().min).all()
-                            && prim_aabb.max.cmple(node.aabb().max).all(),
+                        node.aabb().contains(&prim_aabb),
                         "Primitive {} does not fit in parent {}:\nprimitive: {:?}\nparent:    {:?}",
                         prim_index,
                         parent_index,
@@ -979,7 +985,7 @@ impl Bvh2 {
             if result.require_tight_fit && !self.uses_spatial_splits {
                 assert_eq!(
                     temp_aabb,
-                    *node.aabb(),
+                    node.aabb(),
                     "Primitive do not fit in tightly in parent {node_index}",
                 );
             }
@@ -991,8 +997,8 @@ impl Bvh2 {
                 let right_child_aabb = &self.nodes[right_id];
 
                 assert_eq!(
-                    left_child_aabb.aabb().union(right_child_aabb.aabb()),
-                    *node.aabb(),
+                    left_child_aabb.aabb().union(&right_child_aabb.aabb()),
+                    node.aabb(),
                     "Children {left_id} & {right_id} do not fit in tightly in parent {node_index}",
                 );
             }
@@ -1055,8 +1061,8 @@ impl Bvh2 {
 // Not a member of Bvh2 because of borrow issues when a reference to other things like parents is also taken.
 // Maybe could be cleaner as a macro?
 #[inline]
-fn update_primitives_to_nodes_for_node(
-    node: &Bvh2Node,
+fn update_primitives_to_nodes_for_node<B: Bounds>(
+    node: &Bvh2Node<B>,
     node_id: usize,
     primitive_indices: &[u32],
     primitives_to_nodes: &mut [u32],

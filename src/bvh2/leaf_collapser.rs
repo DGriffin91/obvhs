@@ -12,13 +12,16 @@ use rayon::{
 #[cfg(feature = "parallel")]
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::bvh2::{Bvh2, Bvh2Node};
+use crate::{
+    bounds::Bounds,
+    bvh2::{Bvh2, Bvh2Node},
+};
 
 /// Collapses leaves of the BVH according to the SAH. This optimization
 /// is only helpful for bottom-up builders, as top-down builders already
 /// have a termination criterion that prevents leaf creation when the SAH
 /// cost does not improve.
-pub fn collapse(bvh: &mut Bvh2, max_prims: u32, traversal_cost: f32) {
+pub fn collapse<B: Bounds>(bvh: &mut Bvh2<B>, max_prims: u32, traversal_cost: f32) {
     crate::scope!("collapse");
     let nodes_qty = bvh.nodes.len();
 
@@ -63,10 +66,9 @@ pub fn collapse(bvh: &mut Bvh2, max_prims: u32, traversal_cost: f32) {
                 if left_count > 0 && right_count > 0 && total_count <= max_prims {
                     let left = bvh.nodes[first_child];
                     let right = bvh.nodes[first_child + 1];
-                    let collapse_cost =
-                        node.aabb().half_area() * (total_count as f32 - traversal_cost);
-                    let base_cost = left.aabb().half_area() * left_count as f32
-                        + right.aabb().half_area() * right_count as f32;
+                    let collapse_cost = node.aabb().cost() * (total_count as f32 - traversal_cost);
+                    let base_cost = left.aabb().cost() * left_count as f32
+                        + right.aabb().cost() * right_count as f32;
                     let both_have_same_prim =
                         (left.first_index == right.first_index) && total_count == 2;
 
@@ -194,8 +196,8 @@ pub fn collapse(bvh: &mut Bvh2, max_prims: u32, traversal_cost: f32) {
 // Based on https://github.com/madmann91/bvh/blob/2fd0db62022993963a7343669275647cb073e19a/include/bvh/bottom_up_algorithm.hpp
 #[cfg(not(feature = "parallel"))]
 /// Caller must make sure Bvh2::parents is initialized
-fn bottom_up_traverse<F>(
-    bvh: &Bvh2,
+fn bottom_up_traverse<B: Bounds, F>(
+    bvh: &Bvh2<B>,
     mut process_node: F, // True is for leaf
 ) where
     F: FnMut(bool, usize),
@@ -243,8 +245,8 @@ fn bottom_up_traverse<F>(
 // exactly one thread, which leads to O(n) time complexity.
 #[cfg(feature = "parallel")]
 /// Caller must make sure Bvh2::parents is initialized
-fn bottom_up_traverse<F>(
-    bvh: &Bvh2,
+fn bottom_up_traverse<B: Bounds, F>(
+    bvh: &Bvh2<B>,
     process_node: F, // True is for leaf
 ) where
     F: Fn(bool, usize) + Sync + Send,

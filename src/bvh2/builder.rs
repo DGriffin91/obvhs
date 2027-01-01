@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use crate::{
-    Boundable, BvhBuildParams, ploc::PlocBuilder, splits::split_aabbs_preset, triangle::Triangle,
+    Boundable, BvhBuildParams, bounds::Bounds, ploc::PlocBuilder, splits::split_aabbs_preset,
+    triangle::Triangle,
 };
 
 use super::{Bvh2, leaf_collapser::collapse, reinsertion::ReinsertionOptimizer};
@@ -100,11 +101,11 @@ pub fn build_bvh2_from_tris(
 /// * `core_build_time` - The core BVH build time. Does not include things like initial AABB
 ///   generation or debug validation. This is mostly just here to simplify profiling in [tray_racing](https://github.com/DGriffin91/tray_racing)
 // TODO: we could optionally do imprecise basic Aabb splits.
-pub fn build_bvh2<T: Boundable>(
+pub fn build_bvh2<B: Bounds, T: Boundable<B>>(
     primitives: &[T],
     config: BvhBuildParams,
     core_build_time: &mut Duration,
-) -> Bvh2 {
+) -> Bvh2<B> {
     let start_time = Instant::now();
 
     let mut bvh2 = PlocBuilder::with_capacity(primitives.len()).build(
